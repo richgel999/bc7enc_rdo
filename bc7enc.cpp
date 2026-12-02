@@ -7,6 +7,17 @@
 #include <limits.h>
 #include <algorithm>
 
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(_M_ARM64EC)
+#define BC7ENC_USE_NEON 1
+#if defined(_MSC_VER)
+#include <arm64_neon.h>
+#else
+#include <arm_neon.h>
+#endif
+#else
+#define BC7ENC_USE_NEON 0
+#endif
+
 // Helpers
 static inline int32_t clampi(int32_t value, int32_t low, int32_t high) { if (value < low) value = low; else if (value > high) value = high;	return value; }
 static inline float clampf(float value, float low, float high) { if (value < low) value = low; else if (value > high) value = high;	return value; }
@@ -777,40 +788,143 @@ static uint64_t evaluate_solution(const color_rgba *pLow, const color_rgba *pHig
 	}
 	else
 	{
-		// TODO: This could be improved.
-		for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
+#if BC7ENC_USE_NEON
+		const uint64_t max_err_bound = (uint64_t)pParams->m_weights[0] * 260100ull
+			+ (uint64_t)pParams->m_weights[1] * 644809ull
+			+ (uint64_t)pParams->m_weights[2] * 896809ull
+			+ (pParams->m_has_alpha ? (uint64_t)pParams->m_weights[3] * 65025ull : 0ull);
+
+		if (((N == 4) || (N == 8) || (N == 16)) && (max_err_bound < (1ull << 28)))
 		{
-			uint64_t best_err = UINT64_MAX;
-			uint32_t best_sel = 0;
+			const uint32_t num_groups = N >> 2;
+			int32x4_t vl1[4], vcr1[4], vcb1[4], va1[4];
+			const uint32x4_t vff = vdupq_n_u32(0xFFu);
+			const int32x4_t vc109 = vdupq_n_s32(109);
+			const int32x4_t vc366 = vdupq_n_s32(366);
+			const int32x4_t vc37 = vdupq_n_s32(37);
+
+			for (uint32_t g = 0; g < num_groups; g++)
+			{
+				uint32x4_t wc = vld1q_u32(reinterpret_cast<const uint32_t*>(&weightedColors[g * 4]));
+				int32x4_t r = vreinterpretq_s32_u32(vandq_u32(wc, vff));
+				int32x4_t gr = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc, 8), vff));
+				int32x4_t b = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc, 16), vff));
+				int32x4_t l = vmlaq_s32(vmlaq_s32(vmulq_s32(r, vc109), gr, vc366), b, vc37);
+				vl1[g] = l;
+				vcr1[g] = vsubq_s32(vshlq_n_s32(r, 9), l);
+				vcb1[g] = vsubq_s32(vshlq_n_s32(b, 9), l);
+				if (pParams->m_has_alpha)
+					va1[g] = vreinterpretq_s32_u32(vshrq_n_u32(wc, 24));
+			}
+
+			const uint32x4_t vw0 = vdupq_n_u32(pParams->m_weights[0]);
+			const uint32x4_t vw1 = vdupq_n_u32(pParams->m_weights[1]);
+			const uint32x4_t vw2 = vdupq_n_u32(pParams->m_weights[2]);
+			const uint32x4_t vw3 = vdupq_n_u32(pParams->m_weights[3]);
+			static const uint32_t s_idx_lanes[4][4] = {
+				{ 0, 1, 2, 3 }, { 4, 5, 6, 7 }, { 8, 9, 10, 11 }, { 12, 13, 14, 15 }
+			};
 
 			if (pParams->m_has_alpha)
 			{
-				for (uint32_t j = 0; j < N; j++)
+				for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
 				{
-					uint64_t err = compute_color_distance_rgba(&weightedColors[j], &pParams->m_pPixels[i], true, pParams->m_weights);
-					if (err < best_err)
+					const color_rgba *pC = &pParams->m_pPixels[i];
+					const int l2 = pC->m_c[0] * 109 + pC->m_c[1] * 366 + pC->m_c[2] * 37;
+					const int cr2 = ((int)pC->m_c[0] << 9) - l2;
+					const int cb2 = ((int)pC->m_c[2] << 9) - l2;
+					const int32x4_t vl2 = vdupq_n_s32(l2);
+					const int32x4_t vcr2 = vdupq_n_s32(cr2);
+					const int32x4_t vcb2 = vdupq_n_s32(cb2);
+					const int32x4_t va2 = vdupq_n_s32((int)pC->m_c[3]);
+
+					uint32x4_t best_packed = vdupq_n_u32(UINT32_MAX);
+					for (uint32_t g = 0; g < num_groups; g++)
 					{
-						best_err = err;
-						best_sel = j;
+						int32x4_t dl = vshrq_n_s32(vsubq_s32(vl1[g], vl2), 8);
+						int32x4_t dcr = vshrq_n_s32(vsubq_s32(vcr1[g], vcr2), 8);
+						int32x4_t dcb = vshrq_n_s32(vsubq_s32(vcb1[g], vcb2), 8);
+						int32x4_t da = vsubq_s32(va1[g], va2);
+						uint32x4_t err = vmulq_u32(vw0, vreinterpretq_u32_s32(vmulq_s32(dl, dl)));
+						err = vmlaq_u32(err, vw1, vreinterpretq_u32_s32(vmulq_s32(dcr, dcr)));
+						err = vmlaq_u32(err, vw2, vreinterpretq_u32_s32(vmulq_s32(dcb, dcb)));
+						err = vmlaq_u32(err, vw3, vreinterpretq_u32_s32(vmulq_s32(da, da)));
+						uint32x4_t packed = vorrq_u32(vshlq_n_u32(err, 4), vld1q_u32(s_idx_lanes[g]));
+						best_packed = vminq_u32(best_packed, packed);
 					}
+					uint32_t m = vminvq_u32(best_packed);
+					total_err += (uint64_t)(m >> 4);
+					pResults->m_pSelectors_temp[i] = (uint8_t)(m & 15u);
 				}
 			}
 			else
 			{
-				for (uint32_t j = 0; j < N; j++)
+				for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
 				{
-					uint64_t err = compute_color_distance_rgb(&weightedColors[j], &pParams->m_pPixels[i], true, pParams->m_weights);
-					if (err < best_err)
+					const color_rgba *pC = &pParams->m_pPixels[i];
+					const int l2 = pC->m_c[0] * 109 + pC->m_c[1] * 366 + pC->m_c[2] * 37;
+					const int cr2 = ((int)pC->m_c[0] << 9) - l2;
+					const int cb2 = ((int)pC->m_c[2] << 9) - l2;
+					const int32x4_t vl2 = vdupq_n_s32(l2);
+					const int32x4_t vcr2 = vdupq_n_s32(cr2);
+					const int32x4_t vcb2 = vdupq_n_s32(cb2);
+
+					uint32x4_t best_packed = vdupq_n_u32(UINT32_MAX);
+					for (uint32_t g = 0; g < num_groups; g++)
 					{
-						best_err = err;
-						best_sel = j;
+						int32x4_t dl = vshrq_n_s32(vsubq_s32(vl1[g], vl2), 8);
+						int32x4_t dcr = vshrq_n_s32(vsubq_s32(vcr1[g], vcr2), 8);
+						int32x4_t dcb = vshrq_n_s32(vsubq_s32(vcb1[g], vcb2), 8);
+						uint32x4_t err = vmulq_u32(vw0, vreinterpretq_u32_s32(vmulq_s32(dl, dl)));
+						err = vmlaq_u32(err, vw1, vreinterpretq_u32_s32(vmulq_s32(dcr, dcr)));
+						err = vmlaq_u32(err, vw2, vreinterpretq_u32_s32(vmulq_s32(dcb, dcb)));
+						uint32x4_t packed = vorrq_u32(vshlq_n_u32(err, 4), vld1q_u32(s_idx_lanes[g]));
+						best_packed = vminq_u32(best_packed, packed);
 					}
+					uint32_t m = vminvq_u32(best_packed);
+					total_err += (uint64_t)(m >> 4);
+					pResults->m_pSelectors_temp[i] = (uint8_t)(m & 15u);
 				}
 			}
+		}
+		else
+#endif
+		{
+			// TODO: This could be improved.
+			for (uint32_t i = 0; i < pParams->m_num_pixels; i++)
+			{
+				uint64_t best_err = UINT64_MAX;
+				uint32_t best_sel = 0;
 
-			total_err += best_err;
+				if (pParams->m_has_alpha)
+				{
+					for (uint32_t j = 0; j < N; j++)
+					{
+						uint64_t err = compute_color_distance_rgba(&weightedColors[j], &pParams->m_pPixels[i], true, pParams->m_weights);
+						if (err < best_err)
+						{
+							best_err = err;
+							best_sel = j;
+						}
+					}
+				}
+				else
+				{
+					for (uint32_t j = 0; j < N; j++)
+					{
+						uint64_t err = compute_color_distance_rgb(&weightedColors[j], &pParams->m_pPixels[i], true, pParams->m_weights);
+						if (err < best_err)
+						{
+							best_err = err;
+							best_sel = j;
+						}
+					}
+				}
 
-			pResults->m_pSelectors_temp[i] = (uint8_t)best_sel;
+				total_err += best_err;
+
+				pResults->m_pSelectors_temp[i] = (uint8_t)best_sel;
+			}
 		}
 	}
 
@@ -1445,6 +1559,39 @@ static uint64_t color_cell_compression_est_mode1(uint32_t num_pixels, const colo
 	// Find RGB bounds as an approximation of the block's principle axis
 	uint32_t lr = 255, lg = 255, lb = 255;
 	uint32_t hr = 0, hg = 0, hb = 0;
+#if BC7ENC_USE_NEON
+	{
+		uint32_t i = 0;
+		if (num_pixels >= 4)
+		{
+			uint8x16_t vmin_px = vdupq_n_u8(255);
+			uint8x16_t vmax_px = vdupq_n_u8(0);
+			for (; i + 4 <= num_pixels; i += 4)
+			{
+				uint8x16_t px = vld1q_u8(&pPixels[i].m_c[0]);
+				vmin_px = vminq_u8(vmin_px, px);
+				vmax_px = vmaxq_u8(vmax_px, px);
+			}
+			// Reduce 4 RGBA pixels (4x4 bytes) -> 1 RGBA pixel in lane 0
+			uint8x8_t min2 = vmin_u8(vget_low_u8(vmin_px), vget_high_u8(vmin_px));
+			uint8x8_t max2 = vmax_u8(vget_low_u8(vmax_px), vget_high_u8(vmax_px));
+			min2 = vmin_u8(min2, vext_u8(min2, min2, 4));
+			max2 = vmax_u8(max2, vext_u8(max2, max2, 4));
+			lr = vget_lane_u8(min2, 0); lg = vget_lane_u8(min2, 1); lb = vget_lane_u8(min2, 2);
+			hr = vget_lane_u8(max2, 0); hg = vget_lane_u8(max2, 1); hb = vget_lane_u8(max2, 2);
+		}
+		for (; i < num_pixels; i++)
+		{
+			const color_rgba *pC = &pPixels[i];
+			if (pC->m_c[0] < lr) lr = pC->m_c[0];
+			if (pC->m_c[1] < lg) lg = pC->m_c[1];
+			if (pC->m_c[2] < lb) lb = pC->m_c[2];
+			if (pC->m_c[0] > hr) hr = pC->m_c[0];
+			if (pC->m_c[1] > hg) hg = pC->m_c[1];
+			if (pC->m_c[2] > hb) hb = pC->m_c[2];
+		}
+	}
+#else
 	for (uint32_t i = 0; i < num_pixels; i++)
 	{
 		const color_rgba *pC = &pPixels[i];
@@ -1455,6 +1602,7 @@ static uint64_t color_cell_compression_est_mode1(uint32_t num_pixels, const colo
 		if (pC->m_c[1] > hg) hg = pC->m_c[1];
 		if (pC->m_c[2] > hb) hb = pC->m_c[2];
 	}
+#endif
 		
 	color_rgba lowColor; color_quad_u8_set(&lowColor, lr, lg, lb, 0);
 	color_rgba highColor; color_quad_u8_set(&highColor, hr, hg, hb, 0);
@@ -1486,6 +1634,191 @@ static uint64_t color_cell_compression_est_mode1(uint32_t num_pixels, const colo
 		thresh[i] = (dots[i] + dots[i + 1] + 1) >> 1;
 
 	uint64_t total_err = 0;
+#if BC7ENC_USE_NEON
+	const uint64_t max_pixel_err = perceptual
+		? ((uint64_t)pweights[0] * 260100ull + (uint64_t)pweights[1] * 644809ull + (uint64_t)pweights[2] * 896809ull)
+		: ((uint64_t)(pweights[0] + pweights[1] + pweights[2]) * 65025ull);
+	if (max_pixel_err < (1ull << 30))
+	{
+		const uint32x4_t vff = vdupq_n_u32(0xFFu);
+		const int32x4_t var = vdupq_n_s32(ar);
+		const int32x4_t vag = vdupq_n_s32(ag);
+		const int32x4_t vab = vdupq_n_s32(ab);
+		const int32x4_t vt0 = vdupq_n_s32(thresh[0]);
+		const int32x4_t vt1 = vdupq_n_s32(thresh[1]);
+		const int32x4_t vt2 = vdupq_n_s32(thresh[2]);
+		const int32x4_t vt3 = vdupq_n_s32(thresh[3]);
+		const int32x4_t vt4 = vdupq_n_s32(thresh[4]);
+		const int32x4_t vt5 = vdupq_n_s32(thresh[5]);
+		const int32x4_t vt6 = vdupq_n_s32(thresh[6]);
+		const uint32x4_t vw0 = vdupq_n_u32(pweights[0]);
+		const uint32x4_t vw1 = vdupq_n_u32(pweights[1]);
+		const uint32x4_t vw2 = vdupq_n_u32(pweights[2]);
+
+		if (perceptual)
+		{
+			alignas(16) int32_t l1[8], cr1[8], cb1[8];
+			const int32x4_t vc109 = vdupq_n_s32(109);
+			const int32x4_t vc366 = vdupq_n_s32(366);
+			const int32x4_t vc37 = vdupq_n_s32(37);
+			for (int g = 0; g < 2; g++)
+			{
+				uint32x4_t wc = vld1q_u32(reinterpret_cast<const uint32_t*>(&weightedColors[g * 4]));
+				int32x4_t r = vreinterpretq_s32_u32(vandq_u32(wc, vff));
+				int32x4_t gr = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc, 8), vff));
+				int32x4_t b = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc, 16), vff));
+				int32x4_t l = vmlaq_s32(vmlaq_s32(vmulq_s32(r, vc109), gr, vc366), b, vc37);
+				vst1q_s32(l1 + g * 4, l);
+				vst1q_s32(cr1 + g * 4, vsubq_s32(vshlq_n_s32(r, 9), l));
+				vst1q_s32(cb1 + g * 4, vsubq_s32(vshlq_n_s32(b, 9), l));
+			}
+
+			uint8x16x2_t tbl_l1 = {{ vld1q_u8(reinterpret_cast<const uint8_t*>(l1)), vld1q_u8(reinterpret_cast<const uint8_t*>(l1 + 4)) }};
+			uint8x16x2_t tbl_cr1 = {{ vld1q_u8(reinterpret_cast<const uint8_t*>(cr1)), vld1q_u8(reinterpret_cast<const uint8_t*>(cr1 + 4)) }};
+			uint8x16x2_t tbl_cb1 = {{ vld1q_u8(reinterpret_cast<const uint8_t*>(cb1)), vld1q_u8(reinterpret_cast<const uint8_t*>(cb1 + 4)) }};
+			const uint32x4_t vmul_bcast = vdupq_n_u32(0x01010101u);
+			const uint8x16_t vbyte_off = vreinterpretq_u8_u32(vdupq_n_u32(0x03020100u));
+
+			uint32_t i = 0;
+			for (; i + 4 <= num_pixels; i += 4)
+			{
+				uint32x4_t px = vld1q_u32(reinterpret_cast<const uint32_t*>(&pPixels[i]));
+				int32x4_t vr = vreinterpretq_s32_u32(vandq_u32(px, vff));
+				int32x4_t vg = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 8), vff));
+				int32x4_t vb = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 16), vff));
+				int32x4_t vd = vmlaq_s32(vmlaq_s32(vmulq_s32(var, vr), vag, vg), vab, vb);
+
+				uint32x4_t vs = vdupq_n_u32(0);
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt0));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt1));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt2));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt3));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt4));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt5));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt6));
+
+				uint8x16_t bidx = vaddq_u8(vreinterpretq_u8_u32(vmulq_u32(vshlq_n_u32(vs, 2), vmul_bcast)), vbyte_off);
+				int32x4_t vl1_s = vreinterpretq_s32_u8(vqtbl2q_u8(tbl_l1, bidx));
+				int32x4_t vcr1_s = vreinterpretq_s32_u8(vqtbl2q_u8(tbl_cr1, bidx));
+				int32x4_t vcb1_s = vreinterpretq_s32_u8(vqtbl2q_u8(tbl_cb1, bidx));
+
+				int32x4_t vl2 = vmlaq_s32(vmlaq_s32(vmulq_s32(vr, vc109), vg, vc366), vb, vc37);
+				int32x4_t vcr2 = vsubq_s32(vshlq_n_s32(vr, 9), vl2);
+				int32x4_t vcb2 = vsubq_s32(vshlq_n_s32(vb, 9), vl2);
+
+				int32x4_t dl = vshrq_n_s32(vsubq_s32(vl1_s, vl2), 8);
+				int32x4_t dcr = vshrq_n_s32(vsubq_s32(vcr1_s, vcr2), 8);
+				int32x4_t dcb = vshrq_n_s32(vsubq_s32(vcb1_s, vcb2), 8);
+
+				uint32x4_t verr = vmulq_u32(vw0, vreinterpretq_u32_s32(vmulq_s32(dl, dl)));
+				verr = vmlaq_u32(verr, vw1, vreinterpretq_u32_s32(vmulq_s32(dcr, dcr)));
+				verr = vmlaq_u32(verr, vw2, vreinterpretq_u32_s32(vmulq_s32(dcb, dcb)));
+
+				uint64_t batch_err = (uint64_t)vaddvq_u32(verr);
+				if (total_err + batch_err <= best_err_so_far)
+				{
+					total_err += batch_err;
+				}
+				else
+				{
+					uint32_t lanes[4];
+					vst1q_u32(lanes, verr);
+					for (int k = 0; k < 4; k++)
+					{
+						total_err += lanes[k];
+						if (total_err > best_err_so_far)
+							return total_err;
+					}
+				}
+			}
+
+			for (; i < num_pixels; i++)
+			{
+				const color_rgba *pC = &pPixels[i];
+				int d = ar * pC->m_c[0] + ag * pC->m_c[1] + ab * pC->m_c[2];
+				uint32_t s = (uint32_t)(d >= thresh[0]) + (uint32_t)(d >= thresh[1]) + (uint32_t)(d >= thresh[2]) + (uint32_t)(d >= thresh[3])
+					+ (uint32_t)(d >= thresh[4]) + (uint32_t)(d >= thresh[5]) + (uint32_t)(d >= thresh[6]);
+				const int l2 = pC->m_c[0] * 109 + pC->m_c[1] * 366 + pC->m_c[2] * 37;
+				const int cr2 = ((int)pC->m_c[0] << 9) - l2;
+				const int cb2 = ((int)pC->m_c[2] << 9) - l2;
+				const int dl = (l1[s] - l2) >> 8;
+				const int dcr = (cr1[s] - cr2) >> 8;
+				const int dcb = (cb1[s] - cb2) >> 8;
+				total_err += (pweights[0] * dl * dl) + (pweights[1] * dcr * dcr) + (pweights[2] * dcb * dcb);
+				if (total_err > best_err_so_far)
+					break;
+			}
+		}
+		else
+		{
+			uint8x16x2_t tbl_wc = {{ vld1q_u8(&weightedColors[0].m_c[0]), vld1q_u8(&weightedColors[4].m_c[0]) }};
+			const uint32x4_t vmul_bcast = vdupq_n_u32(0x01010101u);
+			const uint8x16_t vbyte_off = vreinterpretq_u8_u32(vdupq_n_u32(0x03020100u));
+
+			uint32_t i = 0;
+			for (; i + 4 <= num_pixels; i += 4)
+			{
+				uint32x4_t px = vld1q_u32(reinterpret_cast<const uint32_t*>(&pPixels[i]));
+				int32x4_t vr = vreinterpretq_s32_u32(vandq_u32(px, vff));
+				int32x4_t vg = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 8), vff));
+				int32x4_t vb = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 16), vff));
+				int32x4_t vd = vmlaq_s32(vmlaq_s32(vmulq_s32(var, vr), vag, vg), vab, vb);
+
+				uint32x4_t vs = vdupq_n_u32(0);
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt0));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt1));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt2));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt3));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt4));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt5));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt6));
+
+				uint8x16_t bidx = vaddq_u8(vreinterpretq_u8_u32(vmulq_u32(vshlq_n_u32(vs, 2), vmul_bcast)), vbyte_off);
+				uint32x4_t wc = vreinterpretq_u32_u8(vqtbl2q_u8(tbl_wc, bidx));
+				int32x4_t dr = vsubq_s32(vreinterpretq_s32_u32(vandq_u32(wc, vff)), vr);
+				int32x4_t dg = vsubq_s32(vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc, 8), vff)), vg);
+				int32x4_t db = vsubq_s32(vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc, 16), vff)), vb);
+
+				uint32x4_t verr = vmulq_u32(vw0, vreinterpretq_u32_s32(vmulq_s32(dr, dr)));
+				verr = vmlaq_u32(verr, vw1, vreinterpretq_u32_s32(vmulq_s32(dg, dg)));
+				verr = vmlaq_u32(verr, vw2, vreinterpretq_u32_s32(vmulq_s32(db, db)));
+
+				uint64_t batch_err = (uint64_t)vaddvq_u32(verr);
+				if (total_err + batch_err <= best_err_so_far)
+				{
+					total_err += batch_err;
+				}
+				else
+				{
+					uint32_t lanes[4];
+					vst1q_u32(lanes, verr);
+					for (int k = 0; k < 4; k++)
+					{
+						total_err += lanes[k];
+						if (total_err > best_err_so_far)
+							return total_err;
+					}
+				}
+			}
+
+			for (; i < num_pixels; i++)
+			{
+				const color_rgba *pC = &pPixels[i];
+				int d = ar * pC->m_c[0] + ag * pC->m_c[1] + ab * pC->m_c[2];
+				uint32_t s = (uint32_t)(d >= thresh[0]) + (uint32_t)(d >= thresh[1]) + (uint32_t)(d >= thresh[2]) + (uint32_t)(d >= thresh[3])
+					+ (uint32_t)(d >= thresh[4]) + (uint32_t)(d >= thresh[5]) + (uint32_t)(d >= thresh[6]);
+				const color_rgba *pE1 = &weightedColors[s];
+				int dr = (int)pE1->m_c[0] - (int)pC->m_c[0];
+				int dg = (int)pE1->m_c[1] - (int)pC->m_c[1];
+				int db = (int)pE1->m_c[2] - (int)pC->m_c[2];
+				total_err += pweights[0] * (dr * dr) + pweights[1] * (dg * dg) + pweights[2] * (db * db);
+				if (total_err > best_err_so_far)
+					break;
+			}
+		}
+		return total_err;
+	}
+#endif
 	if (perceptual)
 	{
 		// Transform block's interpolated colors to YCbCr
@@ -1583,6 +1916,40 @@ static uint64_t color_cell_compression_est_mode7(uint32_t num_pixels, const colo
 	// Find RGB bounds as an approximation of the block's principle axis
 	uint32_t lr = 255, lg = 255, lb = 255, la = 255;
 	uint32_t hr = 0, hg = 0, hb = 0, ha = 0;
+#if BC7ENC_USE_NEON
+	{
+		uint32_t i = 0;
+		if (num_pixels >= 4)
+		{
+			uint8x16_t vmin_px = vdupq_n_u8(255);
+			uint8x16_t vmax_px = vdupq_n_u8(0);
+			for (; i + 4 <= num_pixels; i += 4)
+			{
+				uint8x16_t px = vld1q_u8(&pPixels[i].m_c[0]);
+				vmin_px = vminq_u8(vmin_px, px);
+				vmax_px = vmaxq_u8(vmax_px, px);
+			}
+			uint8x8_t min2 = vmin_u8(vget_low_u8(vmin_px), vget_high_u8(vmin_px));
+			uint8x8_t max2 = vmax_u8(vget_low_u8(vmax_px), vget_high_u8(vmax_px));
+			min2 = vmin_u8(min2, vext_u8(min2, min2, 4));
+			max2 = vmax_u8(max2, vext_u8(max2, max2, 4));
+			lr = vget_lane_u8(min2, 0); lg = vget_lane_u8(min2, 1); lb = vget_lane_u8(min2, 2); la = vget_lane_u8(min2, 3);
+			hr = vget_lane_u8(max2, 0); hg = vget_lane_u8(max2, 1); hb = vget_lane_u8(max2, 2); ha = vget_lane_u8(max2, 3);
+		}
+		for (; i < num_pixels; i++)
+		{
+			const color_rgba* pC = &pPixels[i];
+			if (pC->m_c[0] < lr) lr = pC->m_c[0];
+			if (pC->m_c[1] < lg) lg = pC->m_c[1];
+			if (pC->m_c[2] < lb) lb = pC->m_c[2];
+			if (pC->m_c[3] < la) la = pC->m_c[3];
+			if (pC->m_c[0] > hr) hr = pC->m_c[0];
+			if (pC->m_c[1] > hg) hg = pC->m_c[1];
+			if (pC->m_c[2] > hb) hb = pC->m_c[2];
+			if (pC->m_c[3] > ha) ha = pC->m_c[3];
+		}
+	}
+#else
 	for (uint32_t i = 0; i < num_pixels; i++)
 	{
 		const color_rgba* pC = &pPixels[i];
@@ -1596,6 +1963,7 @@ static uint64_t color_cell_compression_est_mode7(uint32_t num_pixels, const colo
 		if (pC->m_c[2] > hb) hb = pC->m_c[2];
 		if (pC->m_c[3] > ha) ha = pC->m_c[3];
 	}
+#endif
 
 	color_rgba lowColor; color_quad_u8_set(&lowColor, lr, lg, lb, la);
 	color_rgba highColor; color_quad_u8_set(&highColor, hr, hg, hb, ha);
@@ -1629,6 +1997,187 @@ static uint64_t color_cell_compression_est_mode7(uint32_t num_pixels, const colo
 		thresh[i] = (dots[i] + dots[i + 1] + 1) >> 1;
 
 	uint64_t total_err = 0;
+#if BC7ENC_USE_NEON
+	const uint64_t max_pixel_err = perceptual
+		? ((uint64_t)pweights[0] * 260100ull + (uint64_t)pweights[1] * 644809ull + (uint64_t)pweights[2] * 896809ull + (uint64_t)pweights[3] * 65025ull)
+		: ((uint64_t)(pweights[0] + pweights[1] + pweights[2] + pweights[3]) * 65025ull);
+	if (max_pixel_err < (1ull << 30))
+	{
+		const uint32x4_t vff = vdupq_n_u32(0xFFu);
+		const int32x4_t var = vdupq_n_s32(ar);
+		const int32x4_t vag = vdupq_n_s32(ag);
+		const int32x4_t vab = vdupq_n_s32(ab);
+		const int32x4_t vaa = vdupq_n_s32(aa);
+		const int32x4_t vt0 = vdupq_n_s32(thresh[0]);
+		const int32x4_t vt1 = vdupq_n_s32(thresh[1]);
+		const int32x4_t vt2 = vdupq_n_s32(thresh[2]);
+		const uint32x4_t vw0 = vdupq_n_u32(pweights[0]);
+		const uint32x4_t vw1 = vdupq_n_u32(pweights[1]);
+		const uint32x4_t vw2 = vdupq_n_u32(pweights[2]);
+		const uint32x4_t vw3 = vdupq_n_u32(pweights[3]);
+		const uint32x4_t vmul_bcast = vdupq_n_u32(0x01010101u);
+		const uint8x16_t vbyte_off = vreinterpretq_u8_u32(vdupq_n_u32(0x03020100u));
+
+		if (perceptual)
+		{
+			const int32x4_t vc109 = vdupq_n_s32(109);
+			const int32x4_t vc366 = vdupq_n_s32(366);
+			const int32x4_t vc37 = vdupq_n_s32(37);
+			uint32x4_t wc_u32 = vld1q_u32(reinterpret_cast<const uint32_t*>(&weightedColors[0]));
+			int32x4_t wr = vreinterpretq_s32_u32(vandq_u32(wc_u32, vff));
+			int32x4_t wg = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc_u32, 8), vff));
+			int32x4_t wb = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc_u32, 16), vff));
+			int32x4_t wa = vreinterpretq_s32_u32(vshrq_n_u32(wc_u32, 24));
+			int32x4_t vl1 = vmlaq_s32(vmlaq_s32(vmulq_s32(wr, vc109), wg, vc366), wb, vc37);
+			int32x4_t vcr1 = vsubq_s32(vshlq_n_s32(wr, 9), vl1);
+			int32x4_t vcb1 = vsubq_s32(vshlq_n_s32(wb, 9), vl1);
+			uint8x16_t tbl_l1 = vreinterpretq_u8_s32(vl1);
+			uint8x16_t tbl_cr1 = vreinterpretq_u8_s32(vcr1);
+			uint8x16_t tbl_cb1 = vreinterpretq_u8_s32(vcb1);
+			uint8x16_t tbl_a1 = vreinterpretq_u8_s32(wa);
+
+			alignas(16) int32_t l1[4], cr1[4], cb1[4];
+			vst1q_s32(l1, vl1);
+			vst1q_s32(cr1, vcr1);
+			vst1q_s32(cb1, vcb1);
+
+			uint32_t i = 0;
+			for (; i + 4 <= num_pixels; i += 4)
+			{
+				uint32x4_t px = vld1q_u32(reinterpret_cast<const uint32_t*>(&pPixels[i]));
+				int32x4_t vr = vreinterpretq_s32_u32(vandq_u32(px, vff));
+				int32x4_t vg = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 8), vff));
+				int32x4_t vb = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 16), vff));
+				int32x4_t va = vreinterpretq_s32_u32(vshrq_n_u32(px, 24));
+				int32x4_t vd = vmlaq_s32(vmlaq_s32(vmlaq_s32(vmulq_s32(var, vr), vag, vg), vab, vb), vaa, va);
+
+				uint32x4_t vs = vdupq_n_u32(0);
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt0));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt1));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt2));
+
+				uint8x16_t bidx = vaddq_u8(vreinterpretq_u8_u32(vmulq_u32(vshlq_n_u32(vs, 2), vmul_bcast)), vbyte_off);
+				int32x4_t vl1_s = vreinterpretq_s32_u8(vqtbl1q_u8(tbl_l1, bidx));
+				int32x4_t vcr1_s = vreinterpretq_s32_u8(vqtbl1q_u8(tbl_cr1, bidx));
+				int32x4_t vcb1_s = vreinterpretq_s32_u8(vqtbl1q_u8(tbl_cb1, bidx));
+				int32x4_t va1_s = vreinterpretq_s32_u8(vqtbl1q_u8(tbl_a1, bidx));
+
+				int32x4_t vl2 = vmlaq_s32(vmlaq_s32(vmulq_s32(vr, vc109), vg, vc366), vb, vc37);
+				int32x4_t vcr2 = vsubq_s32(vshlq_n_s32(vr, 9), vl2);
+				int32x4_t vcb2 = vsubq_s32(vshlq_n_s32(vb, 9), vl2);
+
+				int32x4_t dl = vshrq_n_s32(vsubq_s32(vl1_s, vl2), 8);
+				int32x4_t dcr = vshrq_n_s32(vsubq_s32(vcr1_s, vcr2), 8);
+				int32x4_t dcb = vshrq_n_s32(vsubq_s32(vcb1_s, vcb2), 8);
+				int32x4_t dca = vsubq_s32(va, va1_s);
+
+				uint32x4_t verr = vmulq_u32(vw0, vreinterpretq_u32_s32(vmulq_s32(dl, dl)));
+				verr = vmlaq_u32(verr, vw1, vreinterpretq_u32_s32(vmulq_s32(dcr, dcr)));
+				verr = vmlaq_u32(verr, vw2, vreinterpretq_u32_s32(vmulq_s32(dcb, dcb)));
+				verr = vmlaq_u32(verr, vw3, vreinterpretq_u32_s32(vmulq_s32(dca, dca)));
+
+				uint64_t batch_err = (uint64_t)vaddvq_u32(verr);
+				if (total_err + batch_err <= best_err_so_far)
+				{
+					total_err += batch_err;
+				}
+				else
+				{
+					uint32_t lanes[4];
+					vst1q_u32(lanes, verr);
+					for (int k = 0; k < 4; k++)
+					{
+						total_err += lanes[k];
+						if (total_err > best_err_so_far)
+							return total_err;
+					}
+				}
+			}
+
+			for (; i < num_pixels; i++)
+			{
+				const color_rgba* pC = &pPixels[i];
+				int d = ar * pC->m_c[0] + ag * pC->m_c[1] + ab * pC->m_c[2] + aa * pC->m_c[3];
+				uint32_t s = (uint32_t)(d >= thresh[0]) + (uint32_t)(d >= thresh[1]) + (uint32_t)(d >= thresh[2]);
+				const int l2 = pC->m_c[0] * 109 + pC->m_c[1] * 366 + pC->m_c[2] * 37;
+				const int cr2 = ((int)pC->m_c[0] << 9) - l2;
+				const int cb2 = ((int)pC->m_c[2] << 9) - l2;
+				const int dl = (l1[s] - l2) >> 8;
+				const int dcr = (cr1[s] - cr2) >> 8;
+				const int dcb = (cb1[s] - cb2) >> 8;
+				const int dca = (int)pC->m_c[3] - (int)weightedColors[s].m_c[3];
+				total_err += (pweights[0] * dl * dl) + (pweights[1] * dcr * dcr) + (pweights[2] * dcb * dcb) + (pweights[3] * dca * dca);
+				if (total_err > best_err_so_far)
+					break;
+			}
+		}
+		else
+		{
+			uint8x16_t tbl_wc = vld1q_u8(&weightedColors[0].m_c[0]);
+
+			uint32_t i = 0;
+			for (; i + 4 <= num_pixels; i += 4)
+			{
+				uint32x4_t px = vld1q_u32(reinterpret_cast<const uint32_t*>(&pPixels[i]));
+				int32x4_t vr = vreinterpretq_s32_u32(vandq_u32(px, vff));
+				int32x4_t vg = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 8), vff));
+				int32x4_t vb = vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(px, 16), vff));
+				int32x4_t va = vreinterpretq_s32_u32(vshrq_n_u32(px, 24));
+				int32x4_t vd = vmlaq_s32(vmlaq_s32(vmlaq_s32(vmulq_s32(var, vr), vag, vg), vab, vb), vaa, va);
+
+				uint32x4_t vs = vdupq_n_u32(0);
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt0));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt1));
+				vs = vsubq_u32(vs, vcgeq_s32(vd, vt2));
+
+				uint8x16_t bidx = vaddq_u8(vreinterpretq_u8_u32(vmulq_u32(vshlq_n_u32(vs, 2), vmul_bcast)), vbyte_off);
+				uint32x4_t wc = vreinterpretq_u32_u8(vqtbl1q_u8(tbl_wc, bidx));
+				int32x4_t dr = vsubq_s32(vreinterpretq_s32_u32(vandq_u32(wc, vff)), vr);
+				int32x4_t dg = vsubq_s32(vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc, 8), vff)), vg);
+				int32x4_t db = vsubq_s32(vreinterpretq_s32_u32(vandq_u32(vshrq_n_u32(wc, 16), vff)), vb);
+				int32x4_t da = vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(wc, 24)), va);
+
+				uint32x4_t verr = vmulq_u32(vw0, vreinterpretq_u32_s32(vmulq_s32(dr, dr)));
+				verr = vmlaq_u32(verr, vw1, vreinterpretq_u32_s32(vmulq_s32(dg, dg)));
+				verr = vmlaq_u32(verr, vw2, vreinterpretq_u32_s32(vmulq_s32(db, db)));
+				verr = vmlaq_u32(verr, vw3, vreinterpretq_u32_s32(vmulq_s32(da, da)));
+
+				uint64_t batch_err = (uint64_t)vaddvq_u32(verr);
+				if (total_err + batch_err <= best_err_so_far)
+				{
+					total_err += batch_err;
+				}
+				else
+				{
+					uint32_t lanes[4];
+					vst1q_u32(lanes, verr);
+					for (int k = 0; k < 4; k++)
+					{
+						total_err += lanes[k];
+						if (total_err > best_err_so_far)
+							return total_err;
+					}
+				}
+			}
+
+			for (; i < num_pixels; i++)
+			{
+				const color_rgba* pC = &pPixels[i];
+				int d = ar * pC->m_c[0] + ag * pC->m_c[1] + ab * pC->m_c[2] + aa * pC->m_c[3];
+				uint32_t s = (uint32_t)(d >= thresh[0]) + (uint32_t)(d >= thresh[1]) + (uint32_t)(d >= thresh[2]);
+				const color_rgba* pE1 = &weightedColors[s];
+				int dr = (int)pE1->m_c[0] - (int)pC->m_c[0];
+				int dg = (int)pE1->m_c[1] - (int)pC->m_c[1];
+				int db = (int)pE1->m_c[2] - (int)pC->m_c[2];
+				int da = (int)pE1->m_c[3] - (int)pC->m_c[3];
+				total_err += pweights[0] * (dr * dr) + pweights[1] * (dg * dg) + pweights[2] * (db * db) + pweights[3] * (da * da);
+				if (total_err > best_err_so_far)
+					break;
+			}
+		}
+		return total_err;
+	}
+#endif
 	if (perceptual)
 	{
 		// Transform block's interpolated colors to YCbCr
