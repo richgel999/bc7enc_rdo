@@ -4691,8 +4691,12 @@ export void bc7e_compress_blocks(uniform uint32_t num_blocks, uniform uint64_t *
 	assert(pComp_params->m_mode5_rotation_mask != 0);
 	assert(pComp_params->m_uber1_mask != 0);
 	
-	foreach (block_index = 0 ... num_blocks)
+	uniform uint64_t unused_blocks[programCount * 2];
+
+	for (uniform uint32_t first_block = 0; first_block < num_blocks; first_block += programCount)
 	{
+		const bool used = programIndex < num_blocks - first_block;
+		const uint32_t block_index = used ? first_block + programIndex : num_blocks - 1;
 		const uniform color_quad_u8 *varying pSrcPixels = &((const uniform color_quad_u8 *)(pPixelsRGBA))[block_index * 16];
 
 		varying color_quad_i temp_pixels[16];
@@ -4730,22 +4734,24 @@ export void bc7e_compress_blocks(uniform uint32_t num_blocks, uniform uint64_t *
 		bool all_same = lo_r==hi_r && lo_g==hi_g && lo_b==hi_b && lo_a==hi_a;
 
 		uniform uint64_t *varying pBlock = &pBlocks[block_index * 2];
-			
-		cif (all_same)
+		uniform uint64_t *varying pUnused = &unused_blocks[programIndex * 2];
+		const bool has_alpha = (lo_a < 255);
+		const bool encode_alpha = used && !all_same && has_alpha;
+		const bool encode_opaque = used && !all_same && !has_alpha;
+
+		if (used && all_same)
 			handle_block_solid(pBlock, lo_r, lo_g, lo_b, lo_a);
-		else
+
+		// TODO: alpha block mode 6 only
+		if (any(encode_alpha))
+			handle_alpha_block(encode_alpha ? pBlock : pUnused, temp_pixels, pComp_params, &params, (int)lo_a, (int)hi_a);
+
+		if (any(encode_opaque))
 		{
-			const bool has_alpha = (lo_a < 255);
-			// TODO: alpha block mode 6 only
-			cif (has_alpha)
-				handle_alpha_block(pBlock, temp_pixels, pComp_params, &params, (int)lo_a, (int)hi_a);
+			if (pComp_params->m_mode6_only)
+				handle_opaque_block_mode6(encode_opaque ? pBlock : pUnused, temp_pixels, pComp_params, &params);
 			else
-			{
-				if (pComp_params->m_mode6_only)
-					handle_opaque_block_mode6(pBlock, temp_pixels, pComp_params, &params);
-				else
-					handle_opaque_block(pBlock, temp_pixels, pComp_params, &params);
-			}
+				handle_opaque_block(encode_opaque ? pBlock : pUnused, temp_pixels, pComp_params, &params);
 		}
 	}
 }
