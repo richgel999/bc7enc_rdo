@@ -627,8 +627,8 @@ static uint64_t pack_mode7_to_one_color(const color_cell_compressor_params* pPar
 		uint32_t low = (pResults->m_low_endpoint.m_c[i] << 1) | pResults->m_pbits[0];
 		uint32_t high = (pResults->m_high_endpoint.m_c[i] << 1) | pResults->m_pbits[1];
 
-		low = (low << 2) | (low >> 6);
-		high = (high << 2) | (high >> 6);
+		low = (low << 2) | (low >> 4);
+		high = (high << 2) | (high >> 4);
 
 		p.m_c[i] = (uint8_t)((low * (64 - g_bc7_weights2[BC7E_MODE_7_OPTIMAL_INDEX]) + high * g_bc7_weights2[BC7E_MODE_7_OPTIMAL_INDEX] + 32) >> 6);
 	}
